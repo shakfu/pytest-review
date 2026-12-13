@@ -92,8 +92,8 @@ IDIOMATIC_TESTS: dict[str, str] = {
         def test_multi_platform_gate():
             if sys.platform == "win32":
                 pytest.skip("unix-only")
-            elif sys.platform == "darwin":
-                pytest.skip("linux-only")
+            elif sys.platform == "emscripten":
+                pytest.skip("needs subprocess")
             assert compute() == 42
     """,
     "test_guarded_raise_skip": """
@@ -266,8 +266,10 @@ def test_idiomatic_tests_actually_run(pytester: pytest.Pytester) -> None:
         "    return 'key=%d' % fetch()['key']\n"
     )
 
-    module = _STUB_PREAMBLE + "\n\n" + "\n\n".join(
-        textwrap.dedent(source).strip() for source in IDIOMATIC_TESTS.values()
+    module = (
+        _STUB_PREAMBLE
+        + "\n\n"
+        + "\n\n".join(textwrap.dedent(source).strip() for source in IDIOMATIC_TESTS.values())
     )
     pytester.makepyfile(test_golden_idioms=module)
 

@@ -214,3 +214,4 @@ __marimo__/
 CLAUDE.md
 AGENTS.md
 GEMINI.md
+.corpus-cache/

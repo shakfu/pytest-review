@@ -20,8 +20,6 @@ class TestTypedConfigDefaults:
         assert typed.enabled is True
         assert typed.min_assertions == 1
 
-
-
     def test_patterns_config_defaults(self) -> None:
         config = ReviewConfig()
         typed = config.get_patterns_config()
@@ -59,8 +57,6 @@ class TestTypedConfigFromDict:
         )
         typed = config.get_assertions_config()
         assert typed.min_assertions == 3
-
-
 
     def test_performance_config_from_dict(self) -> None:
         config = ReviewConfig.from_dict(

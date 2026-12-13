@@ -54,6 +54,94 @@ def _patched_targets(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
     return targets
 
 
+# Constructors whose instances return whatever the test configured.
+_MOCK_FACTORIES = frozenset(
+    {
+        "Mock",
+        "MagicMock",
+        "AsyncMock",
+        "NonCallableMock",
+        "NonCallableMagicMock",
+        "PropertyMock",
+        "create_autospec",
+    }
+)
+
+
+def _local_mock_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """Names every assignment of which, in this test, builds a mock.
+
+    A mock built with ``wraps=`` forwards to a real object, so it is excluded.
+    """
+    mocks: set[str] = set()
+    other: set[str] = set()
+    for child in ast.walk(node):
+        if not isinstance(child, ast.Assign):
+            continue
+        value = child.value
+        is_mock = (
+            isinstance(value, ast.Call)
+            and _dotted_name(value.func).rsplit(".", 1)[-1] in _MOCK_FACTORIES
+            and not any(kw.arg == "wraps" for kw in value.keywords)
+        )
+        for target in child.targets:
+            if isinstance(target, ast.Name):
+                (mocks if is_mock else other).add(target.id)
+    return mocks - other
+
+
+def _root_name(node: ast.expr) -> str:
+    """Return the base name of an attribute/call/subscript chain, or ""."""
+    while isinstance(node, (ast.Attribute, ast.Call, ast.Subscript)):
+        node = node.func if isinstance(node, ast.Call) else node.value
+    return node.id if isinstance(node, ast.Name) else ""
+
+
+def _mock_tautology(assert_node: ast.Assert, mocks: set[str]) -> str:
+    """Describe how *assert_node* reads back a local mock's configured value, or ""."""
+    for sub in ast.walk(assert_node.test):
+        if isinstance(sub, ast.Call):
+            root = _root_name(sub.func)
+            attr = sub.func.attr if isinstance(sub.func, ast.Attribute) else ""
+            if (
+                root in mocks
+                and not attr.startswith("assert")
+                and attr not in AssertionVisitor._FAKE_MOCK_ASSERTIONS
+            ):
+                return f"calls the local mock '{root}'"
+        elif (
+            isinstance(sub, ast.Attribute)
+            and sub.attr in ("return_value", "side_effect")
+            and _root_name(sub) in mocks
+        ):
+            return f"reads '{sub.attr}' of the local mock '{_root_name(sub)}'"
+    return ""
+
+
+def _existence_check(test: ast.expr) -> str:
+    """Name the existence-only check *test* performs, or "" if it checks a value."""
+    if isinstance(test, ast.Name):
+        return "truthiness"
+    if isinstance(test, ast.Call) and isinstance(test.func, ast.Name):
+        return test.func.id if test.func.id in ("isinstance", "hasattr", "callable") else ""
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1):
+        return ""
+    op, left, right = test.ops[0], test.left, test.comparators[0]
+    if not isinstance(right, ast.Constant):
+        return ""
+    if isinstance(op, ast.IsNot) and right.value is None:
+        # ``re.search(...) is not None`` checks that a pattern matched.
+        called = _dotted_name(left.func) if isinstance(left, ast.Call) else ""
+        return "" if called.startswith("re.") else "is not None"
+    is_len = (
+        isinstance(left, ast.Call) and isinstance(left.func, ast.Name) and left.func.id == "len"
+    )
+    nonempty = (isinstance(op, (ast.Gt, ast.NotEq)) and right.value == 0) or (
+        isinstance(op, ast.GtE) and right.value == 1
+    )
+    return "len > 0" if is_len and nonempty else ""
+
+
 class AssertionVisitor(ast.NodeVisitor):
     """AST visitor that collects assertion information."""
 
@@ -62,10 +150,26 @@ class AssertionVisitor(ast.NodeVisitor):
         {"called", "call_count", "called_once", "called_with", "called_once_with"}
     )
 
-    # pytest helpers that act as assertions (qualified or bare)
-    _PYTEST_HELPERS = frozenset({"raises", "warns", "approx"})
+    # pytest helpers that act as assertions (qualified or bare). ``approx`` is
+    # absent: it verifies nothing outside an ``assert``, which is counted itself.
+    _PYTEST_HELPERS = frozenset({"raises", "warns"})
 
-    def __init__(self) -> None:
+    # pytester's LineMatcher methods, which raise on mismatch.
+    _LINE_MATCHERS = frozenset(
+        {"fnmatch_lines", "re_match_lines", "no_fnmatch_line", "no_re_match_line"}
+    )
+
+    # Names that look like Mock assertions but are not Mock methods. Before
+    # Python 3.12 Mock auto-creates them, so the call returns a truthy Mock.
+    _FAKE_MOCK_ASSERTIONS = frozenset(
+        {"called_with", "called_once_with", "called_once", "has_calls", "any_call", "not_called"}
+    )
+
+    def __init__(self, root: ast.FunctionDef | ast.AsyncFunctionDef | None = None) -> None:
+        self._root = root
+        self.nested_defs: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+        self.loaded_names: set[str] = set()
+        self.fake_mock_assertions: list[tuple[ast.Call, str]] = []
         self.assertions: list[ast.Assert] = []
         self.pytest_assertions: list[ast.Call] = []
         self.helper_assertions: list[ast.Call] = []
@@ -107,11 +211,49 @@ class AssertionVisitor(ast.NodeVisitor):
         ):
             self.uncalled_assertions.append((node, test.attr))
 
+    def _visit_def(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        # Nested helpers are deferred: their assertions run only if they are used.
+        if self._root is not None and node is not self._root:
+            self.nested_defs.append(node)
+            return
+        self.generic_visit(node)
+
+    visit_FunctionDef = _visit_def
+    visit_AsyncFunctionDef = _visit_def
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if isinstance(node.ctx, ast.Load):
+            self.loaded_names.add(node.id)
+
+    def visit_nested_used(self) -> list[str]:
+        """Visit nested helpers the test references; return names of unused ones."""
+        pending = self.nested_defs
+        self.nested_defs = []
+        progress = True
+        while progress:
+            progress = False
+            for helper in list(pending):
+                if helper.name in self.loaded_names:
+                    pending.remove(helper)
+                    self.generic_visit(helper)
+                    progress = True
+            pending.extend(self.nested_defs)
+            self.nested_defs = []
+        return [
+            helper.name
+            for helper in pending
+            if any(isinstance(n, ast.Assert) for n in ast.walk(helper))
+        ]
+
     def visit_Call(self, node: ast.Call) -> None:
         call_name = self._get_call_name(node.func)
+        if isinstance(node.func, ast.Attribute) and call_name in self._FAKE_MOCK_ASSERTIONS:
+            self.fake_mock_assertions.append((node, call_name))
 
         if call_name in self._PYTEST_HELPERS:
             self.pytest_assertions.append(node)
+        elif isinstance(node.func, ast.Attribute) and call_name in self._LINE_MATCHERS:
+            self.helper_assertions.append(node)
         elif self._is_assertion_helper_name(call_name):
             # Mock assertions (mock.assert_called_once, assert_called_with),
             # unittest-style assertions (self.assertEqual, self.assertTrue),
@@ -149,28 +291,27 @@ class AssertionVisitor(ast.NodeVisitor):
         return len(name) > prefix_len and name[prefix_len].isupper()
 
     def _check_trivial(self, node: ast.Assert) -> None:
-        """Check if assertion is trivial (assert True, assert False, etc.)."""
+        """Record assertions whose outcome does not depend on the code under test."""
         test = node.test
 
-        # assert True / assert False
         if isinstance(test, ast.Constant):
-            if test.value is True:
-                self.trivial_assertions.append((node, "assert True"))
-            elif test.value is False:
-                self.trivial_assertions.append((node, "assert False"))
+            if test.value is True or test.value is False:
+                self.trivial_assertions.append((node, f"assert {test.value}"))
+            elif test.value:
+                reason = f"assert {test.value!r} (always truthy)"
+                self.trivial_assertions.append((node, reason))
+            return
 
-        # assert 1, assert "string", etc. (always truthy)
-        elif isinstance(test, ast.Constant) and test.value:
-            self.trivial_assertions.append((node, f"assert {test.value!r} (always truthy)"))
-
-        # assert x == x (tautology)
-        elif (
-            isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)
+        if not (isinstance(test, ast.Compare) and len(test.ops) == 1):
+            return
+        left, right = test.left, test.comparators[0]
+        # Two calls build two values, so ``C(1) == C(1)`` exercises __eq__.
+        if ast.dump(left) != ast.dump(right) or any(
+            isinstance(n, ast.Call) for n in ast.walk(left)
         ):
-            left = ast.dump(test.left)
-            right = ast.dump(test.comparators[0])
-            if left == right:
-                self.trivial_assertions.append((node, "comparing value to itself"))
+            return
+        if isinstance(test.ops[0], (ast.Eq, ast.Is)):
+            self.trivial_assertions.append((node, "comparing value to itself"))
 
     @property
     def total_assertions(self) -> int:
@@ -189,15 +330,20 @@ class AssertionsAnalyzer(StaticAnalyzer):
         self._min_assertions = typed.min_assertions
 
     def _analyze_ast(self, test: TestItemInfo, result: AnalyzerResult) -> None:
-        visitor = AssertionVisitor()
+        visitor = AssertionVisitor(root=test.node)
         visitor.visit(test.node)
+        unused_helpers = visitor.visit_nested_used()
 
         # Check for empty tests (no assertions)
         if visitor.total_assertions == 0:
+            message = "Test has no assertions"
+            if unused_helpers:
+                names = ", ".join(f"'{name}'" for name in unused_helpers)
+                message += f"; the assertions in nested {names} never run: it is never used"
             result.add_issue(
                 Issue(
                     rule="assertions.missing",
-                    message="Test has no assertions",
+                    message=message,
                     severity=Severity.ERROR,
                     file_path=test.file_path,
                     line=test.line,
@@ -252,8 +398,7 @@ class AssertionsAnalyzer(StaticAnalyzer):
                 Issue(
                     rule="assertions.uncalled_assertion",
                     message=(
-                        f"'{attr}' is referenced but never called, so the assertion "
-                        f"is always true"
+                        f"'{attr}' is referenced but never called, so the assertion is always true"
                     ),
                     severity=Severity.ERROR,
                     file_path=test.file_path,
@@ -262,6 +407,41 @@ class AssertionsAnalyzer(StaticAnalyzer):
                     suggestion=f"Call it: {attr}(...)",
                 )
             )
+
+        for call, name in visitor.fake_mock_assertions:
+            result.add_issue(
+                Issue(
+                    rule="assertions.fake_mock_assertion",
+                    message=(
+                        f"'{name}' is not a Mock method; Mock creates it on access, "
+                        f"so the call checks nothing"
+                    ),
+                    severity=Severity.ERROR,
+                    file_path=test.file_path,
+                    line=call.lineno,
+                    test_name=test.name,
+                    suggestion=f"Use assert_{name}(...)",
+                )
+            )
+
+        mocks = _local_mock_names(test.node)
+        for assert_node in visitor.assertions if mocks else []:
+            how = _mock_tautology(assert_node, mocks)
+            if how:
+                result.add_issue(
+                    Issue(
+                        rule="assertions.mock_tautology",
+                        message=(
+                            f"Assertion {how}; it verifies the value the test configured, "
+                            f"not the code under test"
+                        ),
+                        severity=Severity.ERROR,
+                        file_path=test.file_path,
+                        line=assert_node.lineno,
+                        test_name=test.name,
+                        suggestion="Pass the mock to the code under test and assert on its output",
+                    )
+                )
 
         # A test that asserts on a direct call to something it patched is
         # verifying unittest.mock, not the code under test: the patched object's
@@ -273,9 +453,7 @@ class AssertionsAnalyzer(StaticAnalyzer):
                     called = _dotted_name(call.func)
                     if not called:
                         continue
-                    if any(
-                        called == target or target.endswith(f".{called}") for target in patched
-                    ):
+                    if any(called == target or target.endswith(f".{called}") for target in patched):
                         result.add_issue(
                             Issue(
                                 rule="assertions.mock_tautology",
@@ -293,6 +471,31 @@ class AssertionsAnalyzer(StaticAnalyzer):
                             )
                         )
                         break
+
+        # Every check is about existence or type, not value: the test passes for
+        # almost any implementation. INFO, because healthy suites do this when
+        # the type is the behaviour under test (docs/dev/measurement.md).
+        checks = [_existence_check(a.test) for a in visitor.assertions]
+        if (
+            checks
+            and all(checks)
+            and not visitor.pytest_assertions
+            and not visitor.helper_assertions
+        ):
+            result.add_issue(
+                Issue(
+                    rule="assertions.existence_only",
+                    message=(
+                        f"Every assertion checks only existence or type "
+                        f"({', '.join(sorted(set(checks)))}), not a value"
+                    ),
+                    severity=Severity.INFO,
+                    file_path=test.file_path,
+                    line=test.line,
+                    test_name=test.name,
+                    suggestion="Assert the expected value as well",
+                )
+            )
 
         # Check assertion-to-logic ratio. A test whose body is almost all setup
         # and almost no verification is a defect signal, not a style opinion:

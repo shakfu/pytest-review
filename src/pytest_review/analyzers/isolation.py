@@ -31,6 +31,21 @@ def _collect_local_names(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> s
 
     # Walk the function body for other local bindings
     for node in ast.walk(func_node):
+        if node is not func_node and isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+            locals_.add(node.name)
+        if node is not func_node and isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+        ):
+            # A nested helper's parameters (``self``, ``ctx``) are its own locals.
+            args = node.args
+            for arg in args.posonlyargs + args.args + args.kwonlyargs:
+                locals_.add(arg.arg)
+            if args.vararg:
+                locals_.add(args.vararg.arg)
+            if args.kwarg:
+                locals_.add(args.kwarg.arg)
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name):

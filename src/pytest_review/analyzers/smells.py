@@ -144,9 +144,14 @@ class SmellVisitor(ast.NodeVisitor):
         """Check if test has skip decorator."""
         for decorator in node.decorator_list:
             decorator_name = self._get_decorator_name(decorator)
+            if decorator_name in ("xfail", "mark.xfail", "pytest.mark.xfail"):
+                self._check_xfail(decorator, decorator_name)
+                continue
             if decorator_name in (
                 "skip",
                 "skipif",
+                "skipIf",
+                "skipUnless",
                 "pytest.mark.skip",
                 "pytest.mark.skipif",
                 "mark.skip",
@@ -155,6 +160,8 @@ class SmellVisitor(ast.NodeVisitor):
                 "unittest.skipIf",
                 "unittest.skipUnless",
             ):
+                if not self._always_skips(decorator, decorator_name):
+                    continue
                 self._has_skip_marker = True
                 self._result.add_issue(
                     Issue(
@@ -167,6 +174,66 @@ class SmellVisitor(ast.NodeVisitor):
                         suggestion="Ensure skipped tests are tracked and re-enabled when ready",
                     )
                 )
+
+    @staticmethod
+    def _always_skips(decorator: ast.expr, name: str) -> bool:
+        """False for a conditional skip whose condition is evaluated at run time.
+
+        ``@pytest.mark.skipif(sys.platform == "win32", ...)`` is a platform gate,
+        not a dead test. A constant condition, or ``skipif`` with no condition
+        (which pytest treats as unconditional), always skips.
+        """
+        short = name.rsplit(".", 1)[-1]
+        if short == "skip":
+            return True
+        condition: ast.expr | None = None
+        if isinstance(decorator, ast.Call):
+            if decorator.args:
+                condition = decorator.args[0]
+            else:
+                condition = next(
+                    (kw.value for kw in decorator.keywords if kw.arg == "condition"), None
+                )
+        if condition is None:
+            return short == "skipif"
+        if not isinstance(condition, ast.Constant) or isinstance(condition.value, str):
+            return False  # evaluated at run time (pytest also evaluates string conditions)
+        return bool(condition.value) != (short == "skipUnless")
+
+    def _check_xfail(self, decorator: ast.expr, name: str) -> None:
+        """Flag an xfail that cannot fail: non-strict, or ``run=False``.
+
+        A non-strict xfail reports XPASS when the test passes, which does not
+        fail the run, so the test verifies nothing either way.
+        """
+        kwargs = {}
+        if isinstance(decorator, ast.Call):
+            kwargs = {
+                kw.arg: kw.value.value
+                for kw in decorator.keywords
+                if kw.arg and isinstance(kw.value, ast.Constant)
+            }
+            # A non-constant strict= or run= cannot be judged statically.
+            dynamic = {kw.arg for kw in decorator.keywords} - kwargs.keys()
+            if dynamic & {"strict", "run"}:
+                return
+        if kwargs.get("run") is False:
+            reason = "with run=False, so it never runs"
+        elif not kwargs.get("strict", self._analyzer.config.xfail_strict):
+            reason = "without strict=True, so it passes whether or not it fails"
+        else:
+            return
+        self._result.add_issue(
+            Issue(
+                rule="smells.ignored_test",
+                message=f"Test is marked @{name} {reason}",
+                severity=Severity.WARNING,
+                file_path=self._test.file_path,
+                line=decorator.lineno,
+                test_name=self._test.name,
+                suggestion="Use @pytest.mark.xfail(strict=True), or set xfail_strict = true",
+            )
+        )
 
     def _get_decorator_name(self, decorator: ast.expr) -> str:
         """Get the full name of a decorator."""
@@ -359,9 +426,7 @@ class SmellVisitor(ast.NodeVisitor):
         ):
             first = iterable.args[0]
             return (
-                isinstance(first, ast.Constant)
-                and isinstance(first.value, int)
-                and first.value > 0
+                isinstance(first, ast.Constant) and isinstance(first.value, int) and first.value > 0
             )
         return False
 
@@ -395,6 +460,9 @@ class SmellVisitor(ast.NodeVisitor):
         if any(id(a) not in loop_assertions for a in self._assertions):
             return  # at least one assertion runs unconditionally
 
+        # When the vacuity analyzer runs, it reports the loops that actually were
+        # empty; this static guess drops to INFO (docs/dev/measurement.md).
+        severity = Severity.INFO if self._analyzer.config.runtime_vacuity else Severity.WARNING
         self._result.add_issue(
             Issue(
                 rule="smells.vacuous_loop",
@@ -402,7 +470,7 @@ class SmellVisitor(ast.NodeVisitor):
                     "Every assertion is inside a for loop; the test passes without "
                     "verifying anything if the iterable is empty"
                 ),
-                severity=Severity.WARNING,
+                severity=severity,
                 file_path=self._test.file_path,
                 line=vacuous_loops[0].lineno,
                 test_name=self._test.name,

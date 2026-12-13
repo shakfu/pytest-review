@@ -22,6 +22,7 @@ from pytest_review.scoring import ScoringEngine
 # Dummy analyzers used by tests
 # ---------------------------------------------------------------------------
 
+
 class DummyStaticAnalyzer(StaticAnalyzer):
     """A minimal static analyzer for testing the plugin API."""
 
@@ -81,6 +82,7 @@ class NoCategoryAnalyzer(StaticAnalyzer):
 # ---------------------------------------------------------------------------
 # Fake entry point for mocking importlib.metadata
 # ---------------------------------------------------------------------------
+
 
 class _FakeEntryPoint:
     def __init__(self, name: str, cls: type) -> None:
@@ -158,10 +160,13 @@ class TestDiscoverEntryPointAnalyzers:
 
     def test_warns_on_broken_entry_point(self) -> None:
         fake_eps = [_BrokenEntryPoint()]
-        with patch(
-            "pytest_review.plugin.importlib.metadata.entry_points",
-            return_value=fake_eps,
-        ), pytest.warns(UserWarning, match="failed to load analyzer entry point"):
+        with (
+            patch(
+                "pytest_review.plugin.importlib.metadata.entry_points",
+                return_value=fake_eps,
+            ),
+            pytest.warns(UserWarning, match="failed to load analyzer entry point"),
+        ):
             _discover_entry_point_analyzers()
 
     def test_empty_when_no_entry_points(self) -> None:
@@ -229,9 +234,7 @@ class TestScoringWithExtraCategories:
 class TestPluginAPIIntegration:
     """End-to-end tests using pytester with mocked entry points."""
 
-    def test_custom_static_analyzer_issues_appear(
-        self, pytester: pytest.Pytester
-    ) -> None:
+    def test_custom_static_analyzer_issues_appear(self, pytester: pytest.Pytester) -> None:
         """A discovered static analyzer's issues show in the report."""
         fake_eps = [_FakeEntryPoint("dummy", DummyStaticAnalyzer)]
         pytester.makepyfile("""
@@ -248,9 +251,7 @@ class TestPluginAPIIntegration:
         output = result.stdout.str()
         assert "Dummy issue" in output
 
-    def test_custom_analyzer_respects_review_exclude(
-        self, pytester: pytest.Pytester
-    ) -> None:
+    def test_custom_analyzer_respects_review_exclude(self, pytester: pytest.Pytester) -> None:
         """--review-exclude can suppress a third-party analyzer."""
         fake_eps = [_FakeEntryPoint("dummy", DummyStaticAnalyzer)]
         pytester.makepyfile("""
@@ -270,9 +271,7 @@ class TestPluginAPIIntegration:
         output = result.stdout.str()
         assert "Dummy issue" not in output
 
-    def test_custom_analyzer_respects_review_only(
-        self, pytester: pytest.Pytester
-    ) -> None:
+    def test_custom_analyzer_respects_review_only(self, pytester: pytest.Pytester) -> None:
         """--review-only can select only the third-party analyzer."""
         fake_eps = [_FakeEntryPoint("dummy", DummyStaticAnalyzer)]
         pytester.makepyfile("""
@@ -294,9 +293,7 @@ class TestPluginAPIIntegration:
         assert "Dummy issue" in output
         assert "Trivial assertion" not in output
 
-    def test_custom_analyzer_config_from_pyproject(
-        self, pytester: pytest.Pytester
-    ) -> None:
+    def test_custom_analyzer_config_from_pyproject(self, pytester: pytest.Pytester) -> None:
         """Config for a custom analyzer flows through pyproject.toml."""
         fake_eps = [_FakeEntryPoint("dummy", DummyStaticAnalyzer)]
         pytester.makepyfile("""

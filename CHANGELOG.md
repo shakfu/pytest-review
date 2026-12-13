@@ -6,6 +6,62 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-13
+
+This release targets tests written by coding agents. Rules are now measured: a labelled corpus checks recall, and four pinned open-source suites (attrs, click, httpx, requests; 2,197 tests) check how often each rule fires on healthy code. Method and results: `docs/dev/measurement.md`.
+
+### Added
+
+- **`vacuity` analyzer (runtime, Python 3.12+): `vacuity.no_assertion_ran` (WARNING).** Reports a passing test in which none of its `assert` statements executed: an empty loop, an untaken branch, an early `return`, or one parametrized case taking a different path. Static rules can only say a test *could* skip its asserts. It uses `sys.monitoring` LINE events on the test function's code object alone, rather than the `pytest_assertion_pass` hook, which needs an ini option and fresh `.pyc` files. It follows Hypothesis's `@given` to the test body. On attrs (1,407 test items, 59 of 670 test functions under `@given`) it reported nothing and added about 5% to the run. Design: `docs/dev/runtime-assertions.md`.
+
+- `assertions.fake_mock_assertion` (ERROR) -- `m.called_once_with(1)` and similar non-`Mock` names. Before Python 3.12 `Mock` auto-creates them, so the call returns a truthy `Mock` and checks nothing.
+
+- `assertions.mock_tautology` now also covers mocks the test builds itself: calling a local `Mock`/`MagicMock`/`AsyncMock`/`create_autospec` result, or reading its `return_value`/`side_effect`, inside an `assert`. Mocks built with `wraps=` are exempt.
+
+- `smells.ignored_test` now reports `@pytest.mark.xfail` without `strict=True`, which passes whether or not the test fails, and `xfail(run=False)`. The `xfail_strict` ini option is honoured.
+
+- `--review-format=concise`: one `path:line: rule [test] message` line per issue, the shape ruff and mypy use.
+
+- README section on use with coding agents.
+
+- `assertions.existence_only` (INFO): every assertion checks only existence or type, so the test passes for almost any implementation. INFO rather than WARNING because all 12 hits in the healthy suites test a type on purpose.
+
+- Measurement tooling: `make measure` (labelled corpus, also run by the test suite) and `make measure-negatives` (pinned healthy suites).
+
+### Changed
+
+- Terminal findings now show the rule id instead of the analyzer name, so a finding can be suppressed without generating a JSON report. Paths are relative to the working directory.
+
+- `smells.vacuous_loop` drops from WARNING to INFO when the `vacuity` analyzer runs (Python 3.12+, not excluded). On the healthy suites it fired 26 times and no sampled loop was actually empty; `vacuity` reports the loops that were.
+
+- `smells.ignored_test` no longer reports `@pytest.mark.skipif(condition)`, `@unittest.skipIf` or `@unittest.skipUnless` with a runtime condition. That is the platform-gate pattern, already exempt in its `if ...: pytest.skip()` form. A constant or missing condition is still reported.
+
+- `assertions.missing`: asserts inside a nested helper count only if the test uses the helper, and a bare `pytest.approx(...)` statement no longer counts as an assertion. pytester's `fnmatch_lines`, `re_match_lines`, `no_fnmatch_line` and `no_re_match_line` now count, since they raise on mismatch.
+
+### Fixed
+
+- **`--review-diff` ignored uncommitted and untracked files.** It read only `git diff base...HEAD`, so a test file not yet committed was never analyzed. It also joined git's repo-root-relative paths to the working directory, so running pytest from a subdirectory matched nothing.
+
+- **`# review: ignore[...]` above a test had no effect.** Only the function's own source was searched, which starts at `def`. Comment lines directly above the `def` or its decorators now count. Two integration tests passed anyway because they checked that the rule id was absent from terminal output, which never printed rule ids.
+
+- **`isolation.class_attr_modification` reported writes through a nested function's parameters**, such as `ctx.obj = ...` inside a nested `cli(ctx)`, and writes to classes or functions defined inside the test. That was 78 of its 85 hits on the healthy suites.
+
+- **`assertions.trivial` reported `C(1) == C(1)`**, which builds two objects and exercises `__eq__`. Comparisons containing a call are exempt; `x is x` is now reported alongside `x == x`. That removed 24 of its 28 hits on the healthy suites; `x is x` added 1.
+
+- `assertions.trivial` never reported `assert 1` or `assert "text"`: that branch was unreachable.
+
+- Terminal findings within a severity were listed in descending file and line order.
+
+- `test_idiomatic_tests_actually_run` failed on macOS: a golden entry skipped itself on `darwin`.
+
+### Migrating from 0.2.x
+
+- **Terminal output format changed.** Each finding shows the rule id where it showed `<analyzer>`, and paths are relative. Use `--review-format=concise` or `json` for parsing.
+
+- **Expect some new findings**: `assertions.missing` no longer counts asserts in unused nested helpers or a bare `pytest.approx(...)`, and the new ERROR/WARNING rules may fire. Expect fewer `isolation.class_attr_modification` and `assertions.trivial` findings.
+
+- **`vacuity` runs by default on Python 3.12+.** Exclude it with `--review-exclude=vacuity`.
+
 ## [0.2.0] - 2026-08-26
 
 This release re-scopes pytest-review as a **defect finder that complements ruff**, rather than a general test-quality linter. The rule set went from 47 rules to 28, and every remaining rule is meant to indicate an actual defect: a test that verifies nothing, cannot fail, or leaks into other tests.

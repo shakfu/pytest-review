@@ -38,6 +38,7 @@ pytest-review finds defects in your test suite: tests that verify nothing, tests
 | **patterns** | Tests that are slow or fragile: `time.sleep`, network and DB calls, unchecked `subprocess.run` |
 | **performance** | Slow tests, measured at runtime |
 | **leaks** | State a test left behind, measured at runtime: `os.environ`, cwd, `sys.path` |
+| **vacuity** | Passing tests in which none of their `assert` statements ran, measured at runtime (Python 3.12+) |
 
 ## Installation
 
@@ -57,27 +58,25 @@ Example output:
 
 ```
 ====================== pytest-review: Test Quality Report ======================
-  [X] <assertions> examples/bad_tests.py:59 [test_empty_no_assertions] Test has no assertions
+  [X] examples/bad_tests.py:62 assertions.missing [test_empty_no_assertions] Test has no assertions
       Suggestion: Add at least one assertion to verify expected behavior
-  [X] <smells> examples/bad_tests.py:339 [test_swallows_assertion_failure] Test catches Exception, which silently swallows assertion failures
-      Suggestion: Let assertion failures propagate; use pytest.raises() for expected exceptions
-  [!] <isolation> examples/bad_tests.py:352 [test_mutates_process_state] Test calls os.chdir(), which mutates process-wide state
+  [X] examples/bad_tests.py:342 smells.swallowed_assertion [test_swallows_assertion_failure] Test catches Exception, which silently swallows assertion failures
+      Suggestion: Use pytest.raises(...) for expected exceptions and let AssertionError propagate
+  [!] examples/bad_tests.py:334 isolation.process_mutation [test_mutates_process_state] Test mutates process-wide state: os.chdir()
       Suggestion: Use the monkeypatch fixture, which restores state automatically
 ----------------------------------- Summary ------------------------------------
-  Tests analyzed: 30
-  Errors: 17
-  Warnings: 12
+  Tests analyzed: 38
+  Errors: 23
+  Warnings: 17
   Quality: NEEDS IMPROVEMENT
 --------------------------------- Performance ----------------------------------
-  Tests timed: 29
-  Total: 16ms
-  Mean: 1ms | Median: 0ms | P95: 1ms
+  Tests timed: 37
+  Total: 55ms
+  Mean: 1ms | Median: 0ms | P95: 5ms
 ================================================================================
 ```
 
 (Findings trimmed; run it yourself with `pytest examples/bad_tests.py --review`. No score is printed because no threshold is set -- add `--review-min-score=70` to gate a build on it.)
-
-(Findings above are trimmed; the run is `pytest examples/bad_tests.py --review`, and the summary figures are that file's real output.)
 
 By default, `info`-level suggestions are hidden. Pass `--review-min-severity=info` to see them.
 
@@ -86,14 +85,14 @@ By default, `info`-level suggestions are hidden. Pass `--review-min-severity=inf
 | Option | Description |
 |--------|-------------|
 | `--review` | Enable test quality review |
-| `--review-format` | Output format: `terminal` (default), `json`, `html` |
+| `--review-format` | Output format: `terminal` (default), `concise` (one `path:line: rule [test] message` line per issue), `json`, `html` |
 | `--review-output` | Write report to file |
 | `--review-strict` | Fail if quality errors are found |
 | `--review-min-score` | Minimum required score (0-100) |
 | `--review-min-severity` | Only show issues at or above this severity: `info`, `warning` (default), `error`. Display only -- does not affect scoring or `--review-strict`. |
 | `--review-only` | Comma-separated list of analyzers to run |
 | `--review-exclude` | Comma-separated list of analyzers to exclude |
-| `--review-diff` | Only analyze tests in files changed relative to a base branch (default: auto-detect `main`/`master`) |
+| `--review-diff` | Only analyze tests in files changed relative to a base branch (default: auto-detect `main`/`master`), including uncommitted and untracked files |
 | `--review-workers` | Number of parallel worker processes for static analysis. `0` = auto (default), `1` = sequential |
 | `--review-no-cache` | Disable incremental result caching across runs |
 
@@ -147,6 +146,18 @@ performance = { enabled = true, slow_threshold_ms = 500, very_slow_threshold_ms 
 smells = { enabled = true }
 ```
 
+### Suppressing a Rule
+
+Put `# review: ignore[rule1,rule2]` inside the test, or on the comment lines directly above its `def` or decorators:
+
+```python
+# review: ignore[assertions.trivial]
+def test_placeholder():
+    assert True
+```
+
+The rule id is printed on every finding. To suppress a rule everywhere, list it under `[tool.pytest-review.ignore] rules`.
+
 ### Skipping Tests
 
 Use the `review_skip` marker to exclude specific tests from review:
@@ -159,6 +170,27 @@ def test_intentionally_complex():
     # This test won't be analyzed
     ...
 ```
+
+## Use with Coding Agents
+
+Static analysis does not need the tests to run. With `--collect-only` it reviewed this project's 335 tests in 0.7 s:
+
+```bash
+pytest --review --review-diff --review-format=concise --collect-only -q
+```
+
+`--review-diff` covers new and uncommitted test files. `concise` prints one `path:line: rule [test] message` line per issue, like ruff and mypy. Runtime rules (`leaks`, `vacuity`, `performance`) need a full run.
+
+A snippet for `CLAUDE.md` or `AGENTS.md`:
+
+```markdown
+After writing or changing tests, run
+`pytest --review --review-diff --review-strict --review-format=concise`
+and fix every finding. Suppress a finding with `# review: ignore[rule]` only
+when the test is correct, and say why in a comment.
+```
+
+`--review-strict` exits 1 on any ERROR finding. That is the same code as a failing test, so read the output to tell them apart.
 
 ## Scoring (optional CI gate)
 
@@ -206,15 +238,15 @@ So one empty test in a 100-test suite costs 0.7 points, while a suite of nothing
 
 ## Issue Types
 
-Every rule is meant to indicate an actual defect. There are 21 of them, and the list is short on purpose: a rule that fires on healthy code costs more trust than it earns.
+Every rule is meant to indicate an actual defect. There are 31 of them, and the list is short on purpose: a rule that fires on healthy code costs more trust than it earns.
 
 ### Errors (X)
 
 Tests that are broken or verify nothing:
 
-- `assertions.missing` - test has no assertions
+- `assertions.missing` - test has no assertions. Asserts in a nested helper count only if the test uses the helper. A bare `pytest.approx(...)` does not count
 
-- `assertions.trivial` - `assert True`, or comparing a value to itself
+- `assertions.trivial` - `assert True`, a truthy constant, or `x == x` / `x is x`. Comparing two calls (`C(1) == C(1)`) is not reported: it builds two objects and exercises `__eq__`
 
 - `assertions.always_true` - asserting on a generator expression or lambda. The *object* is truthy, so the comparison inside it never runs
 
@@ -231,7 +263,12 @@ Tests that are broken or verify nothing:
 
   Patching a dependency and asserting on the code that *uses* it is the correct pattern and is not reported, nor is asserting on the mock object itself (`mock_fetch.assert_called_once()`), which is a legitimate wiring check.
 
+  The same applies to a mock the test builds itself: `m = MagicMock(return_value=10); assert m() == 10`, or reading back `m.get.return_value`. Mocks built with `wraps=` call the real object and are not reported.
+
   Note there is deliberately **no rule for "too many mocks"**. The right number depends entirely on how many collaborators the code has, and mocking every collaborator is a deliberate style. A count threshold there would be an opinion, not a defect.
+
+- `assertions.fake_mock_assertion` - `m.called_once_with(1)`, `m.has_calls(...)` and similar names are not `Mock` methods. Before Python 3.12, `Mock` creates them on access, so the call returns a truthy `Mock` and checks nothing. Python 3.12+ raises `AttributeError` unless the mock has `unsafe=True`.
+
 - `smells.swallowed_assertion` - `except AssertionError/Exception/BaseException` means the test cannot fail
 
 ### Warnings (!)
@@ -246,9 +283,9 @@ Tests that leak state, cannot fail, or are needlessly fragile:
 
 - `smells.duplicate_assert` - the same assertion twice, usually a copy-paste bug
 
-- `smells.vacuous_loop` - every assertion sits inside a `for` loop, so the test passes having verified nothing when the iterable is empty. Loops over a non-empty literal or `range(n)` are exempt, as is any test with an assertion outside the loop
+- `smells.vacuous_loop` - every assertion sits inside a `for` loop, so the test passes having verified nothing when the iterable is empty. Loops over a non-empty literal or `range(n)` are exempt, as is any test with an assertion outside the loop. INFO when `vacuity` runs (Python 3.12+, not excluded), which reports the loops that actually were empty
 
-- `smells.ignored_test` - skipped by decorator, or by an *unguarded* `pytest.skip(...)`, `pytest.xfail(...)`, `self.skipTest(...)` or `raise SkipTest(...)`. A skip guarded by an `if` (the platform-gate pattern) is not reported.
+- `smells.ignored_test` - skipped unconditionally by decorator (`@skip`, or `@skipif` with a constant or no condition), or by an *unguarded* `pytest.skip(...)`, `pytest.xfail(...)`, `self.skipTest(...)` or `raise SkipTest(...)`. A skip guarded by an `if`, or `@skipif(condition)` with a runtime condition (the platform-gate pattern), is not reported. Also `@pytest.mark.xfail` without `strict=True` (it passes whether or not the test fails) or with `run=False`; pytest's `xfail_strict = true` ini option is honoured.
 
 - `isolation.global_modification` - `global` mutation visible to later tests
 
@@ -270,11 +307,15 @@ Tests that leak state, cannot fail, or are needlessly fragile:
 
 - `leaks.env`, `leaks.cwd`, `leaks.sys_path` - **measured at runtime**: state the test changed and never restored. Compared *after teardown*, so `monkeypatch` and other restoring fixtures are not reported. This catches leaks caused inside a helper or a library call, which nothing in the test's own source reveals
 
+- `vacuity.no_assertion_ran` - **measured at runtime** (Python 3.12+): the test passed, but none of its `assert` statements executed. Catches an empty loop, an untaken branch, or an early `return` as they happen, including a single parametrized case. Applies only to tests that verify through `assert` statements in their own body. Design notes: [`docs/dev/runtime-assertions.md`](docs/dev/runtime-assertions.md)
+
 ### Info (i)
 
 **Hidden by default** -- run with `--review-min-severity=info` (or set `min_severity = "info"` in `pyproject.toml`):
 
 - `assertions.low_ratio` - lots of setup, almost nothing verified
+
+- `assertions.existence_only` - every assertion checks only existence or type (`is not None`, `isinstance`, `hasattr`, `callable`, `len(x) > 0`, a bare name), so the test passes for almost any implementation. Common in agent-written tests. INFO because healthy suites do this when the type is the behaviour under test
 
 - `patterns.hardcoded_path` - absolute path passed to a path-consuming call (`open`, `Path`, `os.*`, `shutil.*`, `glob.*`, `tempfile.*`)
 
@@ -283,6 +324,8 @@ Tests that leak state, cannot fail, or are needlessly fragile:
 - `patterns.slow_call` - suspected database I/O (`cursor.execute()`, `session.query()`)
 
 - `performance.slow` - runtime above `slow_threshold_ms`
+
+Rule precision and recall are measured against a labelled corpus and four pinned open-source suites: see [`docs/dev/measurement.md`](docs/dev/measurement.md).
 
 ## Relationship to ruff
 
@@ -307,6 +350,9 @@ That covers what pytest-review deliberately does **not**:
 | `pytest.raises()` without `match=` | ruff `PT011` |
 | Cyclomatic complexity | ruff `C901` |
 | Fixture and parametrize style | ruff `PT001`-`PT030` |
+| `assert (x, "msg")`, always true | ruff `F631` |
+| Comparison used as a statement (`x == 1`) | ruff `B015` |
+| Extra statements inside `pytest.raises` | ruff `PT012` |
 
 Test naming conventions, magic numbers, assertion counts, and "eager" tests were removed outright: they are style opinions, they fired constantly on healthy code, and none of them indicated a defect.
 

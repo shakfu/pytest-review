@@ -75,6 +75,7 @@ class ScoringEngine:
         "assertions": "assertions",
         "isolation": "isolation",
         "leaks": "isolation",
+        "vacuity": "assertions",
         "patterns": "simplicity",
         "performance": "performance",
         "smells": "clarity",

@@ -16,6 +16,7 @@ from pytest_review.analyzers.leaks import StateLeakAnalyzer
 from pytest_review.analyzers.patterns import PatternsAnalyzer
 from pytest_review.analyzers.performance import PerformanceAnalyzer
 from pytest_review.analyzers.smells import SmellsAnalyzer
+from pytest_review.analyzers.vacuity import VacuityAnalyzer
 
 __all__ = [
     "Analyzer",
@@ -31,5 +32,6 @@ __all__ = [
     "SmellsAnalyzer",
     "StaticAnalyzer",
     "TestItemInfo",
+    "VacuityAnalyzer",
     "parse_suppressed_rules",
 ]

@@ -12,9 +12,7 @@ import pytest
 
 
 class TestStateLeakDetection:
-    def test_detects_env_leak(
-        self, pytester: pytest.Pytester, restore_environ: None
-    ) -> None:
+    def test_detects_env_leak(self, pytester: pytest.Pytester, restore_environ: None) -> None:
         pytester.makepyfile("""
             import os
 

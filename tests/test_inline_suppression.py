@@ -130,3 +130,30 @@ class TestInlineSuppressionIntegration:
         result = pytester.runpytest("--review", "--review-only=assertions,smells")
         result.assert_outcomes(passed=1)
         assert "assertions.trivial" not in result.stdout.str()
+
+
+def test_comment_above_decorator_suppresses(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile("""
+        import pytest
+
+        # review: ignore[assertions.trivial]
+        @pytest.mark.parametrize("x", [1])
+        def test_x(x):
+            assert True
+    """)
+    result = pytester.runpytest("--review", "--review-only=assertions", "-p", "no:cacheprovider")
+    result.assert_outcomes(passed=1)
+    assert "Tests analyzed: 1" in result.stdout.str()
+    assert "assertions.trivial" not in result.stdout.str()
+
+
+def test_comment_separated_by_code_does_not_suppress(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile("""
+        # review: ignore[assertions.trivial]
+        X = 1
+
+        def test_x():
+            assert True
+    """)
+    result = pytester.runpytest("--review", "--review-only=assertions", "-p", "no:cacheprovider")
+    assert "assertions.trivial" in result.stdout.str()

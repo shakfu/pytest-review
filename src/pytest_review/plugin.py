@@ -34,17 +34,22 @@ from pytest_review.analyzers.base import (
     StaticAnalyzer,
     TestItemInfo,
     parse_suppressed_rules,
+    suppression_scope,
 )
 from pytest_review.analyzers.isolation import IsolationStaticAnalyzer
 from pytest_review.analyzers.leaks import StateLeakAnalyzer
 from pytest_review.analyzers.performance import PerformanceAnalyzer
+from pytest_review.analyzers.vacuity import AVAILABLE as VACUITY_AVAILABLE
+from pytest_review.analyzers.vacuity import VacuityAnalyzer
 from pytest_review.config import ReviewConfig
 from pytest_review.reporters.html import HtmlReporter
 from pytest_review.reporters.json import JsonReporter
-from pytest_review.reporters.terminal import TerminalReporter
-from pytest_review.scoring import ScoringEngine
+from pytest_review.reporters.terminal import TerminalReporter, format_concise, sorted_issues
+from pytest_review.scoring import ScoreBreakdown, ScoringEngine
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from _pytest.config import Config
     from _pytest.config.argparsing import Parser
     from _pytest.python import Function
@@ -231,7 +236,7 @@ def _analyze_file_static(
                 if parent is None or parent.name != class_name:
                     continue
             func_source = ast.get_source_segment(source, node) or ""
-            suppressed = parse_suppressed_rules(func_source)
+            suppressed = parse_suppressed_rules(suppression_scope(source, node))
             test_infos.append(
                 TestItemInfo(
                     name=test_name,
@@ -273,13 +278,15 @@ class ReviewPlugin:
     def __init__(self, config: Config) -> None:
         self.pytest_config = config
         self.review_config = ReviewConfig.from_pyproject()
+        with contextlib.suppress(ValueError, AttributeError):
+            self.review_config.xfail_strict = bool(config.getini("xfail_strict"))
         self._static_analyzers: list[StaticAnalyzer] = []
         self._dynamic_analyzers: list[DynamicAnalyzer] = []
         self._results: list[AnalyzerResult] = []
         self._test_infos: list[TestItemInfo] = []
         self._enabled = self._should_enable(config)
         self._test_start_times: dict[str, float] = {}
-        self._score_breakdown: dict[str, object] | None = None
+        self._score_breakdown: ScoreBreakdown | None = None
         self._ast_cache: dict[Path, tuple[str, ast.Module]] = {}
         self._workers: int = int(config.getoption("review_workers", default=0))
         self._use_cache: bool = not config.getoption("review_no_cache", default=False)
@@ -323,6 +330,7 @@ class ReviewPlugin:
         dynamic_analyzers: list[DynamicAnalyzer] = [
             PerformanceAnalyzer(self.review_config),
             StateLeakAnalyzer(self.review_config),
+            VacuityAnalyzer(self.review_config),
         ]
 
         # Discover third-party analyzers via entry points
@@ -346,6 +354,10 @@ class ReviewPlugin:
             if dynamic_analyzer.name in excluded:
                 continue
             self.register_analyzer(dynamic_analyzer)
+
+        self.review_config.runtime_vacuity = VACUITY_AVAILABLE and any(
+            isinstance(a, VacuityAnalyzer) for a in self._dynamic_analyzers
+        )
 
         known = {a.name for a in static_analyzers} | {a.name for a in dynamic_analyzers}
         self._warn_unknown_analyzers("--review-only", allowed, known)
@@ -416,7 +428,7 @@ class ReviewPlugin:
 
                 # Extract just this function's source
                 func_source = ast.get_source_segment(source, node) or ""
-                suppressed = parse_suppressed_rules(func_source)
+                suppressed = parse_suppressed_rules(suppression_scope(source, node))
                 return TestItemInfo(
                     name=test_name,
                     file_path=file_path,
@@ -443,10 +455,11 @@ class ReviewPlugin:
         return None
 
     def _get_changed_files(self, base: str) -> set[Path] | None:
-        """Get test files changed relative to a base branch.
+        """Get files changed relative to a base branch, including uncommitted work.
 
-        Returns None if git is unavailable or the diff fails, so callers
-        can fall back to analyzing everything.
+        Covers commits since the merge base, staged and unstaged edits, and
+        untracked files. Returns None if git is unavailable or a command fails,
+        so callers can fall back to analyzing everything.
         """
         if base == "auto":
             # Detect main or master
@@ -460,8 +473,6 @@ class ReviewPlugin:
                     base = candidate
                     break
             else:
-                import warnings
-
                 warnings.warn(
                     "pytest-review: --review-diff could not detect base branch "
                     "(tried main, master). Analyzing all tests.",
@@ -469,24 +480,40 @@ class ReviewPlugin:
                 )
                 return None
 
-        result = subprocess.run(
-            ["git", "diff", "--name-only", f"{base}...HEAD"],
-            capture_output=True,
-            text=True,
+        toplevel = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True
         )
-        if result.returncode != 0:
-            import warnings
-
+        if toplevel.returncode != 0:
             warnings.warn(
-                f"pytest-review: git diff failed: {result.stderr.strip()}. Analyzing all tests.",
+                f"pytest-review: git diff failed: {toplevel.stderr.strip()}. Analyzing all tests.",
                 stacklevel=2,
             )
             return None
+        root = Path(toplevel.stdout.strip())
 
-        cwd = Path.cwd()
-        return {
-            (cwd / line.strip()).resolve() for line in result.stdout.splitlines() if line.strip()
-        }
+        # Run from the repo root: `git diff` prints root-relative paths, but
+        # `git ls-files` prints cwd-relative ones and only lists cwd's subtree.
+        commands = (
+            ["git", "diff", "--name-only", f"{base}...HEAD"],
+            ["git", "diff", "--name-only", "HEAD"],
+            ["git", "ls-files", "--others", "--exclude-standard"],
+        )
+        changed: set[Path] = set()
+        for cmd in commands:
+            result = subprocess.run(cmd, capture_output=True, text=True, cwd=root)
+            if result.returncode != 0:
+                warnings.warn(
+                    f"pytest-review: git diff failed: {result.stderr.strip()}. "
+                    "Analyzing all tests.",
+                    stacklevel=2,
+                )
+                return None
+            changed.update(
+                (root / line.strip()).resolve()
+                for line in result.stdout.splitlines()
+                if line.strip()
+            )
+        return changed
 
     def _is_path_ignored(self, file_path: Path) -> bool:
         """Check if a file path matches any ignore pattern."""
@@ -523,6 +550,8 @@ class ReviewPlugin:
             "version": __version__,
             "analyzers": analyzer_names,
             "ignore_rules": sorted(self.review_config.ignore_rules),
+            "xfail_strict": self.review_config.xfail_strict,
+            "runtime_vacuity": self.review_config.runtime_vacuity,
             "config": {
                 name: {"enabled": cfg.enabled, "options": cfg.options}
                 for name, cfg in self.review_config.analyzers.items()
@@ -624,9 +653,7 @@ class ReviewPlugin:
     ) -> list[AnalyzerResult]:
         """Run static analysis in parallel across files via ProcessPoolExecutor."""
         max_workers = (
-            self._workers
-            if self._workers > 1
-            else min(os.cpu_count() or 1, len(files_to_analyze))
+            self._workers if self._workers > 1 else min(os.cpu_count() or 1, len(files_to_analyze))
         )
         results: list[AnalyzerResult] = []
         try:
@@ -696,17 +723,13 @@ class ReviewPlugin:
         total_tests = sum(len(ts) for ts in files_to_analyze.values())
 
         if self._should_use_parallel(num_files, total_tests):
-            fresh = self._run_parallel_analysis(
-                files_to_analyze, analyzer_names, ignore_rules
-            )
+            fresh = self._run_parallel_analysis(files_to_analyze, analyzer_names, ignore_rules)
         else:
             fresh = self._run_sequential_analysis(files_to_analyze)
 
         # Store fresh results in cache
         if cache is not None:
-            results_by_file: dict[Path, list[AnalyzerResult]] = {
-                fp: [] for fp in files_to_analyze
-            }
+            results_by_file: dict[Path, list[AnalyzerResult]] = {fp: [] for fp in files_to_analyze}
             for result in fresh:
                 if result.issues and result.issues[0].file_path:
                     fp = result.issues[0].file_path
@@ -764,6 +787,16 @@ class ReviewPlugin:
             if callable(hook):
                 hook(node_id)
 
+    @contextlib.contextmanager
+    def observe_call(self, item: Function) -> Generator[None, None, None]:
+        """Bracket the test function's call for analyzers that opt in."""
+        with contextlib.ExitStack() as stack:
+            for analyzer in self._dynamic_analyzers:
+                hook = getattr(analyzer, "observe_call", None)
+                if callable(hook):
+                    stack.enter_context(hook(item))
+            yield
+
     def get_results(self) -> list[AnalyzerResult]:
         """Get all analysis results."""
         return self._results
@@ -793,7 +826,7 @@ class ReviewPlugin:
         """Check if any analyzer found errors."""
         return any(r.has_errors for r in self._results)
 
-    def _ensure_score_breakdown(self) -> dict[str, object]:
+    def _ensure_score_breakdown(self) -> ScoreBreakdown:
         """Compute and cache the score breakdown."""
         if self._score_breakdown is None:
             # Collect category mappings from analyzers that declare one
@@ -805,20 +838,18 @@ class ReviewPlugin:
                 if dynamic_analyzer.category:
                     extra_categories[dynamic_analyzer.name] = dynamic_analyzer.category
             engine = ScoringEngine(extra_categories=extra_categories or None)
-            breakdown = engine.calculate_score(self._results, len(self._test_infos))
-            self._score_breakdown = breakdown.to_dict()
+            self._score_breakdown = engine.calculate_score(self._results, len(self._test_infos))
         return self._score_breakdown
 
     def calculate_score(self) -> float:
         """Calculate overall quality score."""
         if not self._test_infos:
             return 100.0
-        breakdown = self._ensure_score_breakdown()
-        return float(breakdown["total_score"])  # type: ignore[arg-type]
+        return self._ensure_score_breakdown().total_score
 
     def get_score_breakdown(self) -> dict[str, object]:
         """Get detailed score breakdown."""
-        return self._ensure_score_breakdown()
+        return self._ensure_score_breakdown().to_dict()
 
     def get_performance_stats(self) -> dict[str, float]:
         """Get aggregate performance statistics from the performance analyzer."""
@@ -843,9 +874,7 @@ def _parse_severity(name: str) -> Severity:
         return Severity.WARNING
     if normalized == "error":
         return Severity.ERROR
-    raise ValueError(
-        f"Invalid severity {name!r}; expected one of info, warning, error"
-    )
+    raise ValueError(f"Invalid severity {name!r}; expected one of info, warning, error")
 
 
 def _resolve_strict(config: Config, plugin: ReviewPlugin) -> bool:
@@ -889,8 +918,9 @@ def pytest_addoption(parser: Parser) -> None:
         action="store",
         default="terminal",
         dest="review_format",
-        choices=["terminal", "json", "html"],
-        help="Output format for review report (default: terminal)",
+        choices=["terminal", "concise", "json", "html"],
+        help="Output format for review report (default: terminal). "
+        "concise: one 'path:line: rule [test] message' line per issue",
     )
     group.addoption(
         "--review-output",
@@ -1039,6 +1069,17 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     # We'll get the result in pytest_runtest_makereport
 
 
+@pytest.hookimpl(hookwrapper=True)  # type: ignore[untyped-decorator]
+def pytest_pyfunc_call(pyfuncitem: Function) -> object:
+    """Bracket the test function call itself, excluding fixture setup and teardown."""
+    plugin = _get_plugin(pyfuncitem.config)
+    if plugin is None or not plugin._enabled:
+        yield
+        return
+    with plugin.observe_call(pyfuncitem):
+        yield
+
+
 def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]) -> None:
     """Called after each test phase (setup, call, teardown)."""
     plugin = _get_plugin(item.config)
@@ -1111,6 +1152,18 @@ def pytest_terminal_summary(
         else:
             # Print JSON to stdout
             terminalreporter._tw.line("\n" + json_reporter.get_json())
+
+    elif output_format == "concise":
+        lines = [format_concise(issue) for issue in sorted_issues(results)]
+        if output_file:
+            path = Path(output_file)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("".join(f"{line}\n" for line in lines))
+            terminalreporter._tw.line(f"\npytest-review: report written to {output_file}")
+        else:
+            terminalreporter._tw.line()
+            for line in lines:
+                terminalreporter._tw.line(line)
 
     elif output_format == "html":
         html_reporter = HtmlReporter()

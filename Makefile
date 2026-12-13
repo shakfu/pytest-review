@@ -1,6 +1,6 @@
 .PHONY: install dev test lint typecheck qa clean all review review-html review-json \
        example example-html example-json example-only example-strict example-min-score \
-       example-verify build publish publish-test check
+       example-verify measure measure-negatives build publish publish-test check
 
 all: install test
 
@@ -58,6 +58,8 @@ data = json.load(open('/tmp/review.json')); \
 rules = {i['rule'] for i in data['issues']}; \
 expected = { \
     'assertions.mock_tautology', \
+    'assertions.fake_mock_assertion', \
+    'assertions.existence_only', \
     'smells.vacuous_loop', \
     'assertions.uncalled_assertion', \
     'assertions.always_true', \
@@ -89,6 +91,13 @@ print(f'Expected {len(expected)} rules'); \
 exit(1 if missing else 0) \
 "
 	@echo "All expected rules detected!"
+
+# Rule recall on labelled weak tests; firing rates on pinned healthy suites
+measure:
+	@uv run python scripts/measure.py positives
+
+measure-negatives:
+	@uv run python scripts/measure.py negatives
 
 lint:
 	@uv run ruff check --fix src/ tests/

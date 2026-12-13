@@ -424,3 +424,46 @@ def test_asserts_on_the_thing_it_patched(mock_getcwd):
 
     mock_getcwd.return_value = "/fake"
     assert os.getcwd() == "/fake"
+
+
+def test_asserts_on_a_local_mock():
+    """assertions.mock_tautology - reads back the value the test configured."""
+    from unittest import mock
+
+    m = mock.MagicMock(return_value=10)
+    assert m() == 10
+
+
+def test_misspelled_mock_assertion():
+    """assertions.fake_mock_assertion - Mock auto-creates called_once_with.
+
+    Python 3.12+ raises AttributeError for this name unless unsafe=True;
+    3.9-3.11 pass silently.
+    """
+    from unittest import mock
+
+    m = mock.MagicMock(unsafe=True)
+    m(1)
+    assert m.called_once_with(1)
+
+
+def test_assertions_in_unused_helper():
+    """assertions.missing - the nested helper is never called."""
+
+    def check(value):
+        assert value == 2
+
+    len("ab")
+
+
+@pytest.mark.xfail(reason="flaky")
+def test_non_strict_xfail():
+    """smells.ignored_test - a non-strict xfail passes whether or not it fails."""
+    assert len("ab") == 2
+
+
+def test_existence_only():
+    """assertions.existence_only - passes for almost any implementation."""
+    result = {"a": 1}
+    assert result is not None
+    assert isinstance(result, dict)

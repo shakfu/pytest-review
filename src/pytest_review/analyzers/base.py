@@ -97,6 +97,16 @@ def parse_suppressed_rules(source: str) -> set[str]:
     return suppressed
 
 
+def suppression_scope(source: str, node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    """Source searched for ``# review: ignore[...]``: the function, its decorators,
+    and the comment lines directly above them."""
+    lines = source.splitlines()
+    start = min([node.lineno] + [d.lineno for d in node.decorator_list]) - 1
+    while start > 0 and lines[start - 1].lstrip().startswith("#"):
+        start -= 1
+    return "\n".join(lines[start : node.end_lineno])
+
+
 @dataclass
 class TestItemInfo:
     """Information about a test function for analysis."""

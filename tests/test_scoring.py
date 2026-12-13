@@ -224,10 +224,7 @@ class TestScoringEngine:
             return engine.calculate_score(results, total_tests=10).total_score
 
         many_warnings = one_test_with(
-            [
-                Issue("smells.a", "m", Severity.WARNING, test_name="test_bad")
-                for _ in range(5)
-            ]
+            [Issue("smells.a", "m", Severity.WARNING, test_name="test_bad") for _ in range(5)]
         )
         single_error = one_test_with(
             [Issue("assertions.weak", "m", Severity.ERROR, test_name="test_bad")]

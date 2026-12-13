@@ -255,3 +255,99 @@ class TestReporterIntegration:
 
         content = output_file.read_text()
         assert "<!DOCTYPE html>" in content
+
+
+class TestTerminalReporterOutput:
+    """Terminal output as an agent reads it: rule ids, ordering, relative paths."""
+
+    _MODULE = """
+        def test_first():
+            pass
+
+        def test_second():
+            try:
+                assert 1 + 1 == 2
+            except Exception:
+                pass
+
+        def test_third():
+            pass
+    """
+
+    def _issue_lines(self, pytester: pytest.Pytester) -> list[str]:
+        pytester.makepyfile(test_mod=self._MODULE)
+        result = pytester.runpytest("--review", "-p", "no:cacheprovider")
+        return [line for line in result.outlines if line.lstrip().startswith("[")]
+
+    def test_lines_carry_rule_id(self, pytester: pytest.Pytester) -> None:
+        lines = self._issue_lines(pytester)
+
+        assert any("assertions.missing [test_first]" in line for line in lines)
+        assert any("smells.swallowed_assertion [test_second]" in line for line in lines)
+
+    def test_errors_first_then_ascending_line(self, pytester: pytest.Pytester) -> None:
+        lines = self._issue_lines(pytester)
+
+        errors = [line for line in lines if line.lstrip().startswith("[X]")]
+        assert lines[: len(errors)] == errors
+        error_lines = [int(line.split(":")[1].split()[0]) for line in errors]
+        assert error_lines == sorted(error_lines)
+        assert len(error_lines) == 3
+
+    def test_paths_are_relative_to_cwd(self, pytester: pytest.Pytester) -> None:
+        lines = self._issue_lines(pytester)
+
+        assert lines
+        assert all(line.split()[1].startswith("test_mod.py:") for line in lines)
+
+
+class TestConciseFormat:
+    _MODULE = """
+        def test_empty():
+            pass
+
+        def test_trivial():
+            assert True
+    """
+
+    def test_one_line_per_issue(self, pytester: pytest.Pytester) -> None:
+        pytester.makepyfile(test_mod=self._MODULE)
+        result = pytester.runpytest("--review", "--review-format=concise", "-p", "no:cacheprovider")
+
+        result.stdout.fnmatch_lines(
+            [
+                "test_mod.py:1: assertions.missing [test_empty] Test has no assertions",
+                "test_mod.py:5: assertions.trivial [test_trivial] Trivial assertion: assert True",
+            ]
+        )
+        assert "Suggestion" not in result.stdout.str()
+        assert "Quality Report" not in result.stdout.str()
+
+    def test_writes_to_file(self, pytester: pytest.Pytester) -> None:
+        pytester.makepyfile(test_mod=self._MODULE)
+        pytester.runpytest(
+            "--review",
+            "--review-format=concise",
+            "--review-output=out/review.txt",
+            "-p",
+            "no:cacheprovider",
+        )
+
+        lines = (pytester.path / "out" / "review.txt").read_text().splitlines()
+        assert [line.split(": ", 2)[1].split()[0] for line in lines] == [
+            "assertions.missing",
+            "assertions.trivial",
+        ]
+
+    def test_issue_without_path_uses_test_id(self) -> None:
+        from pytest_review.reporters.terminal import format_concise
+
+        issue = Issue(
+            rule="leaks.env",
+            message="Test left os.environ modified: X",
+            severity=Severity.WARNING,
+            test_name="tests/test_a.py::test_x",
+        )
+        assert format_concise(issue) == (
+            "tests/test_a.py::test_x: leaks.env Test left os.environ modified: X"
+        )

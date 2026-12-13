@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import sys
 from pathlib import Path
 
 import pytest
@@ -539,3 +540,140 @@ class TestSmellsAnalyzerIntegration:
         result.assert_outcomes(skipped=1)
         assert "pytest.skip" in result.stdout.str()
         assert "runtime" in result.stdout.str()
+
+
+class TestXfail:
+    @staticmethod
+    def _rules(source: str, xfail_strict: bool = False) -> list[str]:
+        config = ReviewConfig(xfail_strict=xfail_strict)
+        result = SmellsAnalyzer(config).analyze(make_test_info(source))
+        return [issue.rule for issue in result.issues]
+
+    @pytest.mark.parametrize(
+        "decorator",
+        [
+            "@pytest.mark.xfail",
+            "@pytest.mark.xfail(reason='bug')",
+            "@pytest.mark.xfail(strict=False)",
+            "@mark.xfail(strict=True, run=False)",
+        ],
+    )
+    def test_detected(self, decorator: str) -> None:
+        source = f"{decorator}\ndef test_example():\n    assert compute() == 1\n"
+        assert self._rules(source) == ["smells.ignored_test"]
+
+    @pytest.mark.parametrize(
+        "decorator",
+        ["@pytest.mark.xfail(strict=True)", "@pytest.mark.xfail(strict=STRICT)"],
+    )
+    def test_strict_not_detected(self, decorator: str) -> None:
+        source = f"{decorator}\ndef test_example():\n    assert compute() == 1\n"
+        assert self._rules(source) == []
+
+    def test_ini_xfail_strict_makes_default_strict(self) -> None:
+        source = "@pytest.mark.xfail\ndef test_example():\n    assert compute() == 1\n"
+        assert self._rules(source, xfail_strict=True) == []
+
+    def test_explicit_non_strict_overrides_ini(self) -> None:
+        source = (
+            "@pytest.mark.xfail(strict=False)\ndef test_example():\n    assert compute() == 1\n"
+        )
+        assert self._rules(source, xfail_strict=True) == ["smells.ignored_test"]
+
+
+def test_plugin_reads_xfail_strict_ini(pytester: pytest.Pytester) -> None:
+    pytester.makeini("[pytest]\nxfail_strict = true\n")
+    pytester.makepyfile(
+        """
+        import pytest
+
+        @pytest.mark.xfail
+        def test_x():
+            assert 1 + 1 == 3
+        """
+    )
+    result = pytester.runpytest("--review", "-p", "no:cacheprovider")
+    assert "smells.ignored_test" not in result.stdout.str()
+    assert "Tests analyzed: 1" in result.stdout.str()
+
+
+class TestConditionalSkipDecorator:
+    @staticmethod
+    def _rules(decorator: str) -> list[str]:
+        source = f"{decorator}\ndef test_example():\n    assert compute() == 1\n"
+        result = SmellsAnalyzer(ReviewConfig()).analyze(make_test_info(source))
+        return [issue.rule for issue in result.issues]
+
+    @pytest.mark.parametrize(
+        "decorator",
+        [
+            "@pytest.mark.skipif(sys.version_info < (3, 12), reason='needs 3.12')",
+            "@pytest.mark.skipif(condition=IS_WINDOWS, reason='posix')",
+            "@pytest.mark.skipif('sys.platform == \"win32\"')",
+            "@unittest.skipIf(IS_WINDOWS, 'posix')",
+            "@skipUnless(HAS_NUMPY, 'needs numpy')",
+            "@pytest.mark.skipif(False, reason='never skips')",
+            "@unittest.skipUnless(True, 'never skips')",
+        ],
+    )
+    def test_runtime_gate_not_reported(self, decorator: str) -> None:
+        assert self._rules(decorator) == []
+
+    @pytest.mark.parametrize(
+        "decorator",
+        [
+            "@pytest.mark.skip",
+            "@pytest.mark.skip(reason='later')",
+            "@pytest.mark.skipif(True, reason='always')",
+            "@pytest.mark.skipif(reason='no condition')",
+            "@pytest.mark.skipif",
+            "@unittest.skipIf(1, 'always')",
+            "@unittest.skipUnless(False, 'always')",
+        ],
+    )
+    def test_unconditional_skip_reported(self, decorator: str) -> None:
+        assert self._rules(decorator) == ["smells.ignored_test"]
+
+
+class TestVacuousLoopSeverity:
+    _SOURCE = "def test_example(items):\n    for item in items:\n        assert item > 0\n"
+
+    @pytest.mark.parametrize(("runtime_vacuity", "expected"), [(False, "warning"), (True, "info")])
+    def test_severity_follows_runtime_check(self, runtime_vacuity: bool, expected: str) -> None:
+        config = ReviewConfig(runtime_vacuity=runtime_vacuity)
+        issues = SmellsAnalyzer(config).analyze(make_test_info(self._SOURCE)).issues
+        assert [(i.rule, i.severity.value) for i in issues] == [("smells.vacuous_loop", expected)]
+
+
+_LOOP_MODULE = """
+    import pytest
+
+    @pytest.fixture
+    def items():
+        return [1, 2]
+
+    def test_loop(items):
+        for item in items:
+            assert item > 0
+"""
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="vacuity needs sys.monitoring")
+def test_vacuous_loop_hidden_when_vacuity_runs(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(_LOOP_MODULE)
+    result = pytester.runpytest("--review", "-p", "no:cacheprovider")
+    assert "Tests analyzed: 1" in result.stdout.str()
+    assert "smells.vacuous_loop" not in result.stdout.str()
+
+
+def test_vacuous_loop_warns_when_vacuity_excluded(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(_LOOP_MODULE)
+    result = pytester.runpytest("--review", "--review-exclude=vacuity", "-p", "no:cacheprovider")
+    result.stdout.fnmatch_lines(["*[[]!] *smells.vacuous_loop*"])
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 12), reason="checks the pre-3.12 behaviour")
+def test_vacuous_loop_warns_without_monitoring(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(_LOOP_MODULE)
+    result = pytester.runpytest("--review", "-p", "no:cacheprovider")
+    result.stdout.fnmatch_lines(["*[[]!] *smells.vacuous_loop*"])

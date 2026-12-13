@@ -103,9 +103,7 @@ class TestParametrizedTests:
         # The same issue must not be repeated once per parameter set
         assert output.count("Trivial assertion") == 1
 
-    def test_parametrized_method_in_class_is_analyzed(
-        self, pytester: pytest.Pytester
-    ) -> None:
+    def test_parametrized_method_in_class_is_analyzed(self, pytester: pytest.Pytester) -> None:
         """Class-based parametrized tests resolve to the right ClassDef."""
         pytester.makepyfile("""
             import pytest

@@ -2,12 +2,42 @@
 
 from __future__ import annotations
 
+import contextlib
+from pathlib import Path
 from typing import TYPE_CHECKING
+
+from pytest_review.analyzers.base import Severity
 
 if TYPE_CHECKING:
     from _pytest.terminal import TerminalReporter as PytestTerminalReporter
 
     from pytest_review.analyzers.base import AnalyzerResult, Issue
+
+_SEVERITY_RANK = {Severity.ERROR: 0, Severity.WARNING: 1, Severity.INFO: 2}
+
+
+def sorted_issues(results: list[AnalyzerResult]) -> list[Issue]:
+    """Flatten *results* into issues ordered by severity (errors first), file, line."""
+    issues = [issue for result in results for issue in result.issues]
+    issues.sort(key=lambda i: (_SEVERITY_RANK[i.severity], str(i.file_path or ""), i.line or 0))
+    return issues
+
+
+def format_location(issue: Issue) -> str:
+    """Return ``path:line``, with the path relative to the cwd when it is beneath it."""
+    if not issue.file_path:
+        return ""
+    path = Path(issue.file_path)
+    with contextlib.suppress(ValueError, OSError):
+        path = path.resolve().relative_to(Path.cwd().resolve())
+    return f"{path}:{issue.line}" if issue.line else str(path)
+
+
+def format_concise(issue: Issue) -> str:
+    """One line per issue: ``path:line: rule [test] message``."""
+    location = format_location(issue) or issue.test_name or ""
+    test = f" [{issue.test_name}]" if issue.test_name and issue.file_path else ""
+    return f"{location}: {issue.rule}{test} {issue.message}"
 
 
 class TerminalReporter:
@@ -33,26 +63,18 @@ class TerminalReporter:
         """Write the review section header."""
         self._tw.sep("=", "pytest-review: Test Quality Report", bold=True)
 
-    def write_issue(self, issue: Issue, analyzer_name: str | None = None) -> None:
+    def write_issue(self, issue: Issue) -> None:
         """Write a single issue to the terminal."""
         severity = issue.severity.value
         symbol = self.SEVERITY_SYMBOLS.get(severity, "?")
         color = self.SEVERITY_COLORS.get(severity, "white")
 
-        # Build location string
-        location_parts = []
-        if issue.file_path:
-            location_parts.append(str(issue.file_path))
-            if issue.line:
-                location_parts.append(str(issue.line))
-        location = ":".join(location_parts)
-
-        # Format: [X] <analyzer> path:line [test_name] message
+        # Format: [X] path:line rule [test_name] message
         self._tw.write(f"  [{symbol}] ", **{color: True})
-        if analyzer_name:
-            self._tw.write(f"<{analyzer_name}> ")
+        location = format_location(issue)
         if location:
             self._tw.write(f"{location} ")
+        self._tw.write(f"{issue.rule} ")
         if issue.test_name:
             self._tw.write(f"[{issue.test_name}] ", bold=True)
         self._tw.line(issue.message)
@@ -61,29 +83,13 @@ class TerminalReporter:
             self._tw.line(f"      Suggestion: {issue.suggestion}", cyan=True)
 
     def write_results(self, results: list[AnalyzerResult]) -> None:
-        """Write all analyzer results."""
-        # Collect issues with analyzer attribution
-        all_issues: list[tuple[str, Issue]] = []
-        for result in results:
-            for issue in result.issues:
-                all_issues.append((result.analyzer_name, issue))
-
-        if not all_issues:
+        """Write all issues, errors first, then by file and line."""
+        issues = sorted_issues(results)
+        if not issues:
             self._tw.line("  No quality issues found.", green=True)
             return
-
-        # Sort by severity (errors first) then by file/line
-        all_issues.sort(
-            key=lambda pair: (
-                pair[1].severity,
-                str(pair[1].file_path) if pair[1].file_path else "",
-                pair[1].line or 0,
-            ),
-            reverse=True,
-        )
-
-        for analyzer_name, issue in all_issues:
-            self.write_issue(issue, analyzer_name=analyzer_name)
+        for issue in issues:
+            self.write_issue(issue)
 
     def write_summary(self, results: list[AnalyzerResult], total_tests: int) -> None:
         """Write summary statistics."""

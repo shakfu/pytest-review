@@ -10,7 +10,7 @@ from typing import Any
 if sys.version_info >= (3, 11):
     import tomllib
 else:
-    import tomli as tomllib  # type: ignore[import-not-found]
+    import tomli as tomllib  # type: ignore[import-not-found]  # ty: ignore[import-not-found]
 
 
 @dataclass
@@ -76,6 +76,10 @@ class ReviewConfig:
     analyzers: dict[str, AnalyzerConfig] = field(default_factory=dict)
     ignore_paths: list[str] = field(default_factory=list)
     ignore_rules: list[str] = field(default_factory=list)
+    # Mirrors pytest's ``xfail_strict`` ini option; set by the plugin.
+    xfail_strict: bool = False
+    # True when the runtime vacuity check will run; set by the plugin.
+    runtime_vacuity: bool = False
 
     def __post_init__(self) -> None:
         normalized = (self.min_severity or "warning").lower()

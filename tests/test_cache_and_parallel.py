@@ -59,7 +59,6 @@ class TestResultSerialization:
         restored = _deserialize_results(serialized)
         assert restored == []
 
-
     def test_round_trip_with_no_file_path(self) -> None:
         original = [
             AnalyzerResult(
@@ -177,18 +176,16 @@ class TestIncrementalCache:
 
         # Modify the file to fix the trivial assertion
         test_file.write_text(
-            'def test_validates_result_matches_expected():\n'
-            '    result = 1 + 1\n'
-            '    assert result == 2\n',
+            "def test_validates_result_matches_expected():\n"
+            "    result = 1 + 1\n"
+            "    assert result == 2\n",
             encoding="utf-8",
         )
         result2 = pytester.runpytest("--review", "--review-min-score=1")
         # The trivial assertion issue should no longer appear
         assert "Trivial assertion" not in result2.stdout.str()
 
-    def test_identical_files_keep_separate_cache_entries(
-        self, pytester: pytest.Pytester
-    ) -> None:
+    def test_identical_files_keep_separate_cache_entries(self, pytester: pytest.Pytester) -> None:
         """Files with identical contents must not share a cache entry.
 
         The key must include the file path; otherwise the second run serves one
@@ -211,8 +208,10 @@ class TestIncrementalCache:
             assert "test_alpha.py" in output
             assert "test_beta.py" in output
             # Exactly one trivial-assertion issue per file, not two for one file
-            assert output.count("test_alpha.py:2 [test_x] Trivial assertion") == 1
-            assert output.count("test_beta.py:2 [test_x] Trivial assertion") == 1
+            line = "test_alpha.py:2 assertions.trivial [test_x] Trivial assertion"
+            assert output.count(line) == 1
+            line = "test_beta.py:2 assertions.trivial [test_x] Trivial assertion"
+            assert output.count(line) == 1
 
     def test_cached_run_matches_uncached_run(self, pytester: pytest.Pytester) -> None:
         """Identical-content files score the same with and without the cache."""
@@ -332,9 +331,7 @@ class TestCacheKeyCoversAnalysisInputs:
 
         classes = dict(_get_static_analyzer_classes())
         classes.pop(sorted(classes)[0])
-        monkeypatch.setattr(
-            "pytest_review.plugin._get_static_analyzer_classes", lambda: classes
-        )
+        monkeypatch.setattr("pytest_review.plugin._get_static_analyzer_classes", lambda: classes)
 
         assert self._hash_with_default_config() != before
 
@@ -347,9 +344,7 @@ class TestCacheKeyCoversAnalysisInputs:
 
         classes = dict(_get_static_analyzer_classes())
         classes.pop(sorted(classes)[0])
-        monkeypatch.setattr(
-            "pytest_review.plugin._get_static_analyzer_classes", lambda: classes
-        )
+        monkeypatch.setattr("pytest_review.plugin._get_static_analyzer_classes", lambda: classes)
 
         assert ReviewPlugin._analyzer_implementation_hash() != baseline
 
@@ -392,13 +387,9 @@ class TestParallelAnalysis:
         """,
         )
 
-        sequential = pytester.runpytest(
-            "--review", "--review-workers=1", "--review-no-cache"
-        )
+        sequential = pytester.runpytest("--review", "--review-workers=1", "--review-no-cache")
         # Force parallel even for a small suite
-        parallel = pytester.runpytest(
-            "--review", "--review-workers=2", "--review-no-cache"
-        )
+        parallel = pytester.runpytest("--review", "--review-workers=2", "--review-no-cache")
 
         def extract_score(out: str) -> str:
             for line in out.splitlines():
@@ -406,6 +397,4 @@ class TestParallelAnalysis:
                     return line.strip()
             return ""
 
-        assert extract_score(sequential.stdout.str()) == extract_score(
-            parallel.stdout.str()
-        )
+        assert extract_score(sequential.stdout.str()) == extract_score(parallel.stdout.str())
